@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "charbel.achievements",
+  "name": "Desktop Achievements",
+  "version": "1.0.0",
+  "author": "charbel",
+  "license": "MIT",
+  "description": "64 badges that unlock as you use Omarchy, with levels, secrets, and share cards drawn like an Omarchy desktop. Tracked locally from Hyprland events; nothing leaves the machine.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Achievements",
+    "description": "A trophy with your unlocked badges; click for the full collection.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
