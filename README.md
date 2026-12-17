@@ -38,7 +38,7 @@ No network access, no services, no root. It runs as your user and writes only to
 - **The trophy** in the bar shows how many badges you have. It turns your bar's alert colour while there are new ones you haven't seen, and gives a little pulse when one unlocks.
 - **Levels:** the trophy itself changes as the collection grows: Newcomer, Bronze (4), Silver (10), Gold (20), Platinum (32), Diamond (44), Legend (56), and Omarchist for all 64. Each level-up is announced.
 - **The collection:** click the trophy for all 64 badges. Click a badge to see what it is, how rare it is, and how far along you are. Secret badges show only a riddle until you find them.
-- **Sharing:** every unlock arrives as a notification carrying its share card, with a Share button that copies it to the clipboard and saves it to `~/Pictures/Achievements`. Unlocked badges have the same button in the collection. Cards follow your current theme: its wallpaper, its window border, its colours.
+- **Sharing:** every unlock arrives as a notification carrying its share card, with a Share button that copies it to the clipboard and saves it to `~/Pictures/Achievements`. Unlocked badges have the same button in the collection. Cards follow your current theme: its wallpaper, its window border, its colours. Cards render one at a time, the wallpaper is decoded once per wallpaper under a fixed memory and time budget, and a wallpaper larger than 40 megapixels or 64 MiB gives a plain card instead. If the clipboard or Pictures can't be reached, the card says which one; a card saved to Pictures never replaces a file already there.
 
 ## The badges
 

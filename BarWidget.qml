@@ -416,11 +416,13 @@ BarWidget {
           readonly property string phase: root.shareStateFor(detail.item)
           visible: detail.open
           width: visible ? implicitWidth : 0
-          iconText: phase === "busy" ? "\u{F0772}" : (phase === "done" ? "\u{F0E1E}" : "\u{F0497}")
+          // Copied only when the clipboard took it.
+          readonly property bool copied: phase === "done" || phase === "copied"
+          iconText: phase === "busy" ? "\u{F0772}" : (copied ? "\u{F0E1E}" : "\u{F0497}")
           iconSpinning: phase === "busy"
-          text: phase === "busy" ? strings.t("card.copying") : (phase === "done" ? strings.t("card.copied") : strings.t("card.share"))
-          foreground: phase === "done" ? popup.accent : popup.fg
-          selected: phase === "done"
+          text: phase === "busy" ? strings.t("card.copying") : (copied ? strings.t("card.copied") : strings.t("card.share"))
+          foreground: copied ? popup.accent : popup.fg
+          selected: copied
           fontSize: Style.font.bodySmall
           anchors.verticalCenter: parent.verticalCenter
           onClicked: if (root.live && detail.item && phase !== "busy") root.service.share(detail.item.id)
@@ -431,16 +433,26 @@ BarWidget {
       Row {
         id: shareStatus
         readonly property string phase: root.shareStateFor(detail.item)
-        visible: phase === "done" || phase === "failed"
+        readonly property bool ok: phase === "done"
+        readonly property bool hasFile: phase === "done" || phase === "saved"
+        visible: phase !== "idle" && phase !== "busy"
         width: parent.width
         spacing: Style.space(8)
 
         Text {
           textFormat: Text.PlainText
-          text: shareStatus.phase === "done"
-            ? strings.t("card.savedTo").arg(root.prettyPath(root.live ? root.service.sharePath : ""))
-            : strings.t("card.shareFailed")
-          color: shareStatus.phase === "done" ? Qt.darker(popup.fg, 1.2) : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+          // Saving and copying are reported separately: either can fail alone.
+          text: {
+            var where = root.prettyPath(root.live ? root.service.sharePath : "")
+            switch (shareStatus.phase) {
+            case "done": return strings.t("card.savedTo").arg(where)
+            case "copied": return strings.t("card.copiedNotSaved")
+            case "saved": return strings.t("card.savedNotCopied").arg(where)
+            case "lost": return strings.t("card.shareLost")
+            default: return strings.t("card.shareFailed")
+            }
+          }
+          color: shareStatus.ok ? Qt.darker(popup.fg, 1.2) : (root.bar ? root.bar.urgent : Commons.Color.urgent)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           wrapMode: Text.Wrap
@@ -450,7 +462,7 @@ BarWidget {
 
         Button {
           id: openFolder
-          visible: shareStatus.phase === "done"
+          visible: shareStatus.hasFile
           iconText: "\u{F024F}"
           text: strings.t("card.openFolder")
           foreground: popup.fg

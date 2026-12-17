@@ -6,16 +6,27 @@
     share.py card <json>     Render the card and copy it; print where it was
                              saved. No notification: the achievements card
                              shows the result itself.
-    share.py copy <png> <copied-title> <copied-body>
+    share.py copy <png> <strings-json>
                              Copy a rendered card to the clipboard and save it
-                             to Pictures (the notification's Share button).
+                             to Pictures (the notification's Share button), and
+                             say which of the two worked.
     share.py render <json>   Only render; print the PNG path (for tests).
 
 <json> comes from Service.qml. Every value in it is bounded and escaped here,
 and every program is run with an argv list: nothing is ever handed to a shell.
+
+Resources: one card renders at a time (a lock in the cards directory, shared
+by every copy of this script), the wallpaper is decoded at most once per
+wallpaper and under a fixed pixel, memory and time budget, and a wallpaper
+over that budget gives a plain card instead. Files appear only whole: each
+is written to a private temporary file and moved into place, and a card saved
+to Pictures never replaces a file that is already there.
 """
 
 import base64
+import contextlib
+import errno
+import fcntl
 import hashlib
 import html
 import math
@@ -24,9 +35,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
+import time
 
 HOME = os.path.expanduser("~")
 STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
@@ -40,6 +54,19 @@ FONT = "JetBrainsMono Nerd Font, JetBrainsMono NF, monospace"
 CHAR = 0.6  # JetBrains Mono advance, in em
 ID_RE = re.compile(r"^[a-z0-9-]{1,48}$")
 HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+# The wallpaper budget. A wallpaper over it is left out of the card.
+MAX_WALL_BYTES = 64 * 1024 * 1024
+MAX_WALL_SIDE = 16384
+MAX_WALL_PIXELS = 40_000_000           # 8K is 33 MP
+MAX_WALL_CACHE_BYTES = 4 * 1024 * 1024  # the blurred 1200x630 JPEG
+MAX_CARD_BYTES = 16 * 1024 * 1024
+# ImageMagick's own hard limits, so a file whose header lies still can't take
+# more: past these the decode fails at once instead of spilling to disk.
+MAGICK_LIMITS = ["-limit", "memory", "256MiB", "-limit", "map", "512MiB", "-limit", "disk", "0",
+                 "-limit", "width", str(MAX_WALL_SIDE), "-limit", "height", str(MAX_WALL_SIDE),
+                 "-limit", "list-length", "4", "-limit", "thread", "2", "-limit", "time", "20"]
+LOCK_WAIT = 45  # seconds to wait for another render before drawing a plain card
 
 
 def s(value, limit=200):
@@ -102,22 +129,60 @@ def rarity_color(colors, rarity):
     }.get(rarity, colors["foreground"])
 
 
+def wallpaper_within_budget(path, size):
+    """Whether the wallpaper's header promises a decode within the budget.
+    Reads the header only (-ping); MAGICK_LIMITS backs this up during the decode."""
+    if size <= 0 or size > MAX_WALL_BYTES:
+        return False
+    try:
+        out = subprocess.run(["magick", "identify", *MAGICK_LIMITS, "-ping", "-format", "%w %h", path + "[0]"],
+                             capture_output=True, text=True, timeout=5, check=True).stdout
+        w, h = (int(v) for v in out.split()[:2])
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    return 0 < w <= MAX_WALL_SIDE and 0 < h <= MAX_WALL_SIDE and w * h <= MAX_WALL_PIXELS
+
+
 def wallpaper_uri():
-    """The current wallpaper, cover-cropped, softly blurred, as a data URI."""
+    """The current wallpaper, cover-cropped, softly blurred, as a data URI.
+
+    Decoded once per wallpaper: the blurred result is kept in the cards
+    directory, keyed by the file's identity, so a run of unlocks reuses it.
+    Called only while holding the render lock."""
     link = os.path.join(THEME_DIR, "background")
     path = os.path.realpath(link)
-    if not os.path.isfile(path) or not re.search(r"\.(png|jpe?g|webp|avif|bmp|gif)$", path, re.I):
-        return ""
-    if not shutil.which("magick"):
+    if not re.search(r"\.(png|jpe?g|webp|avif|bmp|gif)$", path, re.I):
         return ""
     try:
-        out = subprocess.run(
-            ["magick", path + "[0]", "-resize", f"{W}x{H}^", "-gravity", "center", "-extent", f"{W}x{H}",
-             "-resize", "25%", "-blur", "0x5", "-resize", "400%", "-quality", "82", "jpg:-"],
-            capture_output=True, timeout=10, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
+        st = os.stat(path)
+    except OSError:
         return ""
-    return "data:image/jpeg;base64," + base64.b64encode(out).decode("ascii") if out else ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    key = hashlib.sha256(f"v1\0{path}\0{st.st_dev}\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:24]
+    cached = os.path.join(CARDS_DIR, f".wall-{key}.jpg")
+    out = read_private(cached, MAX_WALL_CACHE_BYTES)
+    if out is None:
+        if not shutil.which("magick") or not wallpaper_within_budget(path, st.st_size):
+            return ""
+        try:
+            out = subprocess.run(
+                ["magick", *MAGICK_LIMITS, "-define", f"jpeg:size={W * 2}x{H * 2}", path + "[0]",
+                 "-resize", f"{W}x{H}^", "-gravity", "center", "-extent", f"{W}x{H}",
+                 "-resize", "25%", "-blur", "0x5", "-resize", "400%", "-quality", "82", "jpg:-"],
+                capture_output=True, timeout=25, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            return ""
+        if not out or len(out) > MAX_WALL_CACHE_BYTES:
+            return ""
+        # Only the current wallpaper's blur is kept.
+        for name in os.listdir(CARDS_DIR):
+            if name.startswith(".wall-") and name.endswith(".jpg") and name != os.path.basename(cached):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(CARDS_DIR, name))
+        with contextlib.suppress(OSError):
+            write_atomic(cached, out)
+    return "data:image/jpeg;base64," + base64.b64encode(out).decode("ascii")
 
 
 def glyph_uri(glyph, color, size):
@@ -134,7 +199,7 @@ def glyph_uri(glyph, color, size):
         text = glyph.replace("%", "%%")
         if text.startswith("@"):
             text = " " + text
-        out = subprocess.run(["magick", "-background", "none", "-fill", color, "-font", font,
+        out = subprocess.run(["magick", *MAGICK_LIMITS, "-background", "none", "-fill", color, "-font", font,
                               "-pointsize", str(size), "label:" + text, "-trim", "+repage", "png:-"],
                              capture_output=True, timeout=10, check=True).stdout
     except (subprocess.SubprocessError, OSError):
@@ -203,7 +268,7 @@ def text(x0, y0, value, size, fill, weight="normal", anchor="start", opacity=1, 
             f'text-anchor="{anchor}" fill="{fill}" fill-opacity="{opacity}" letter-spacing="{spacing}" {extra}>{x(value)}</text>')
 
 
-def card_svg(d):
+def card_svg(d, wallpaper=True):
     """A share card drawn as an Omarchy desktop: a top bar, and three tiled
     windows on the theme's wallpaper. Colour is spent where Omarchy spends it:
     the focused window's border, the prompt, the cursor. Everything else is
@@ -234,7 +299,7 @@ def card_svg(d):
     add("</defs>")
 
     # The desktop: the theme's own wallpaper, softened.
-    wall = wallpaper_uri()
+    wall = wallpaper_uri() if wallpaper else ""
     if wall:
         add(f'<image href="{wall}" x="0" y="0" width="{W}" height="{H}" preserveAspectRatio="xMidYMid slice"/>')
         add(f'<rect width="{W}" height="{H}" fill="{dark}" fill-opacity="0.35"/>')
@@ -449,17 +514,93 @@ def data_from(raw):
         "collection": s(j.get("collection"), 40),
         "collectionCount": s(j.get("collectionCount"), 60),
         "brand": s(j.get("brand"), 60),
-        "notify": {k: s(notify.get(k), 160) for k in ("title", "share", "copied", "saved")},
+        "notify": {**{k: s(notify.get(k), 160) for k in ("title", "share")},
+                   "copy": {k: s(notify.get(k), 200) or v for k, v in COPY_STRINGS.items()}},
     }
 
 
-def render(d):
+# --- Files -----------------------------------------------------------------
+
+def ensure_cards_dir():
+    """The cards directory: ours, a real directory, and private."""
     os.makedirs(CARDS_DIR, mode=0o700, exist_ok=True)
-    out = os.path.join(CARDS_DIR, d["id"] + ".png")
-    svg = card_svg(d).encode("utf-8")
+    st = os.lstat(CARDS_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(errno.EPERM, "cards directory is not ours", CARDS_DIR)
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        os.chmod(CARDS_DIR, 0o700)
+
+
+def read_private(path, limit):
+    """A regular file's bytes, never through a symlink; None if missing or too big."""
     try:
-        subprocess.run(["rsvg-convert", "-w", str(W), "-h", str(H), "-f", "png", "-o", out],
-                       input=svg, check=True, timeout=20, capture_output=True)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > limit:
+            return None
+        data = f.read(limit + 1)
+    return data if 0 < len(data) <= limit else None
+
+
+def write_atomic(path, data, mode=0o600):
+    """Write a private temporary file beside path, then rename it over path:
+    readers see the old file or the new one, never part of one, and a symlink
+    planted at path is replaced rather than followed."""
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def render_lock(wait=None):
+    """One render at a time across every copy of this script. Yields whether
+    the lock was taken; without it the caller draws a plain card."""
+    wait = LOCK_WAIT if wait is None else wait
+    fd = os.open(os.path.join(CARDS_DIR, ".render.lock"),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    held = False
+                    break
+                time.sleep(0.1)
+        yield held
+    finally:
+        os.close(fd)
+
+
+def render(d):
+    try:
+        ensure_cards_dir()
+    except OSError:
+        return ""
+    out = os.path.join(CARDS_DIR, d["id"] + ".png")
+    try:
+        with render_lock() as held:
+            svg = card_svg(d, wallpaper=held).encode("utf-8")
+            png = subprocess.run(["rsvg-convert", "-w", str(W), "-h", str(H), "-f", "png"],
+                                 input=svg, check=True, timeout=20, capture_output=True).stdout
+            if not png or len(png) > MAX_CARD_BYTES:
+                return ""
+            write_atomic(out, png)
     except (subprocess.SubprocessError, OSError):
         return ""
     return out
@@ -484,18 +625,128 @@ def pictures_dir():
     return os.path.join(path, "Achievements")
 
 
+def same_content(path, data):
+    existing = read_private(path, MAX_CARD_BYTES)
+    return existing is not None and existing == data
+
+
+def save_to_pictures(data, name):
+    """Save a card in Pictures without replacing anything already there: the
+    same card again reuses its file, a different file under the name moves
+    this one to name-2.png, name-3.png and so on. Returns the path, or ""."""
+    try:
+        dest_dir = pictures_dir()
+        os.makedirs(dest_dir, exist_ok=True)
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+        stem = name[:-len(".png")]
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=dest_dir)
+    except OSError:
+        return ""
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        for i in range(1, 1000):
+            dest = os.path.join(dest_dir, stem + (f"-{i}" if i > 1 else "") + ".png")
+            if same_content(dest, data):
+                return dest
+            try:
+                # A hard link appears whole and fails if the name is taken,
+                # even by a dangling symlink.
+                os.link(tmp, dest, follow_symlinks=False)
+                return dest
+            except FileExistsError:
+                continue
+            except OSError:
+                # A filesystem without hard links: create exclusively instead.
+                try:
+                    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+                except FileExistsError:
+                    continue
+                try:
+                    with os.fdopen(out, "wb") as f:
+                        f.write(data)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.unlink(dest)
+                    return ""
+                return dest
+        return ""
+    except OSError:
+        return ""
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def to_clipboard(data):
+    """Whether wl-copy took the card. wl-copy forks to serve the clipboard,
+    so its output is not captured: a pipe would be held open by that fork."""
+    if not shutil.which("wl-copy"):
+        return False
+    try:
+        result = subprocess.run(["wl-copy", "--type", "image/png"], input=data, timeout=10,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return result.returncode == 0
+
+
 def copy(png):
-    """Clipboard plus a copy in Pictures; returns the saved path, or exits."""
+    """Clipboard plus a copy in Pictures, each tried on its own.
+    Returns (saved path or "", copied); exits if png is not one of our cards."""
     real = os.path.realpath(png)
-    if os.path.dirname(real) != os.path.realpath(CARDS_DIR) or not os.path.isfile(real) or not real.endswith(".png"):
+    if os.path.dirname(real) != os.path.realpath(CARDS_DIR) or not real.endswith(".png"):
         sys.exit(1)
-    dest_dir = pictures_dir()
-    os.makedirs(dest_dir, exist_ok=True)
-    saved = os.path.join(dest_dir, os.path.basename(real))
-    shutil.copyfile(real, saved)
-    with open(real, "rb") as f:
-        subprocess.run(["wl-copy", "--type", "image/png"], stdin=f, timeout=10, check=False)
-    return saved
+    data = read_private(real, MAX_CARD_BYTES)
+    if data is None:
+        sys.exit(1)
+    copied = to_clipboard(data)
+    saved = save_to_pictures(data, os.path.basename(real))
+    return saved, copied
+
+
+# What the notification says after Share, by outcome. Service.qml passes the
+# translations; these cover a notification sent before an update.
+COPY_STRINGS = {
+    "copied": "Copied to the clipboard",
+    "saved": "Paste it anywhere. Also saved to %1",
+    "notSaved": "Paste it anywhere. Couldn't save a copy to Pictures.",
+    "notCopied": "Couldn't copy to the clipboard",
+    "savedOnly": "Saved to %1",
+    "failed": "Couldn't share the card",
+    "failedBody": "The clipboard and Pictures were both out of reach.",
+}
+
+
+def copy_strings(argv):
+    """The strings-JSON form, or the older <copied-title> <copied-body> form."""
+    out = dict(COPY_STRINGS)
+    if len(argv) == 4:
+        try:
+            j = json.loads(argv[3])
+        except ValueError:
+            j = {}
+        if isinstance(j, dict):
+            out.update({k: s(j.get(k), 200) for k in COPY_STRINGS if s(j.get(k), 200)})
+    elif len(argv) == 5:
+        out["copied"], out["saved"] = s(argv[3], 160) or out["copied"], s(argv[4], 200) or out["saved"]
+    return out
+
+
+def copy_message(t, saved, copied):
+    where = saved.replace(HOME, "~", 1) if saved else ""
+    if copied and saved:
+        return t["copied"], t["saved"].replace("%1", where)
+    if copied:
+        return t["copied"], t["notSaved"]
+    if saved:
+        return t["notCopied"], t["savedOnly"].replace("%1", where)
+    return t["failed"], t["failedBody"]
 
 
 def main(argv):
@@ -510,18 +761,24 @@ def main(argv):
         elif mode == "card":
             if not png:
                 sys.exit(1)
-            print(copy(png))
+            saved, copied = copy(png)
+            # Two lines, for Service.qml: where it was saved, and whether the
+            # clipboard took it. Either can fail without the other.
+            print("saved\t" + saved)
+            print("copied\t" + ("1" if copied else "0"))
         else:
             t = d["notify"]
             if png:
                 notify("-u", "normal", "-g", d["glyph"], "--image", png, t["title"], d["body"],
-                       "--action", t["share"] or "Share", SELF, "copy", "--with", png, t["copied"], t["saved"])
+                       "--action", t["share"] or "Share", SELF, "copy", "--with", png, json.dumps(t["copy"]))
             else:
                 notify("-u", "normal", "-g", d["glyph"], t["title"], d["body"])
-    elif mode == "copy" and len(argv) == 5:
-        saved = copy(argv[2])
-        notify("-g", "\U000F018F", "--image", saved, s(argv[3], 160),
-               s(argv[4], 200).replace("%1", saved.replace(HOME, "~", 1)))
+    elif mode == "copy" and len(argv) in (4, 5):
+        strings = copy_strings(argv)
+        saved, copied = copy(argv[2])
+        title, body = copy_message(strings, saved, copied)
+        glyph = "\U000F018F" if copied or saved else "\U000F0028"
+        notify("-g", glyph, "--image", saved or argv[2], title, body)
     else:
         sys.exit(2)
 

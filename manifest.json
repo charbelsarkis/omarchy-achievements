@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "charbel.achievements",
   "name": "Desktop Achievements",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "charbel",
   "license": "MIT",
   "description": "64 badges that unlock as you use Omarchy, with levels, secrets, and share cards drawn like an Omarchy desktop. Tracked locally from Hyprland events; nothing leaves the machine.",

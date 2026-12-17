@@ -118,7 +118,16 @@ Item {
       clock: when.toLocaleDateString(locale, "ddd d MMM") + "  " + when.toLocaleTimeString(locale, "HH:mm"),
       brand: strings.t("share.brand"),
       keys: { rarity: strings.t("share.keyRarity"), level: strings.t("share.keyLevel"), unlocked: strings.t("share.keyUnlocked") },
-      notify: { share: strings.t("notify.share"), copied: strings.t("share.copied"), saved: strings.t("share.saved") }
+      notify: {
+        share: strings.t("notify.share"),
+        copied: strings.t("share.copied"),
+        saved: strings.t("share.saved"),
+        notSaved: strings.t("share.notSaved"),
+        notCopied: strings.t("share.notCopied"),
+        savedOnly: strings.t("share.savedOnly"),
+        failed: strings.t("share.failed"),
+        failedBody: strings.t("share.failedBody")
+      }
     }
   }
 
@@ -162,18 +171,42 @@ Item {
     return c
   }
 
+  // Unlocks are announced one at a time: a burst of them (several rules at
+  // startup, say) waits its turn instead of rendering cards side by side.
+  // share.py also takes a lock, so a Share click can't overlap one either.
+  // The queue holds at most one entry per badge and level.
+  property var announceQueue: []
+
   // argv only: the card travels as one JSON argument, never through a shell.
   function announce(id) {
     var c = cardFor(id)
-    if (c) Util.execArgv([shareScript, "unlock", JSON.stringify(c)])
+    if (c) enqueueAnnouncement(c)
   }
 
   function announceLevel(index) {
-    Util.execArgv([shareScript, "unlock", JSON.stringify(levelCard(index))])
+    enqueueAnnouncement(levelCard(index))
+  }
+
+  function enqueueAnnouncement(card) {
+    if (announceQueue.length >= Model.ACHIEVEMENTS.length + Model.LEVELS.length) return
+    announceQueue.push(JSON.stringify(card))
+    nextAnnouncement()
+  }
+
+  function nextAnnouncement() {
+    if (announceProc.running || announceQueue.length === 0) return
+    announceProc.command = [shareScript, "unlock", announceQueue.shift()]
+    announceProc.running = true
+  }
+
+  Process {
+    id: announceProc
+    onExited: if (root) Qt.callLater(root.nextAnnouncement)
   }
 
   // The Share button on the card. Its progress and result show in the card,
-  // which sits above notifications: idle, busy, done or failed.
+  // which sits above notifications: idle, busy, then done (copied and saved),
+  // copied (not saved), saved (not copied), lost (neither) or failed (no card).
   property string shareId: ""
   property string shareState: "idle"
   property string sharePath: ""
@@ -200,9 +233,21 @@ Item {
     id: shareProc
     stdout: StdioCollector { id: shareOut }
     onExited: function(exitCode) {
-      var path = String(shareOut.text || "").trim().split("\n")[0]
-      root.sharePath = exitCode === 0 && path.charAt(0) === "/" ? path : ""
-      root.shareState = root.sharePath ? "done" : "failed"
+      var saved = "", copied = false
+      var lines = exitCode === 0 ? String(shareOut.text || "").slice(0, 8192).split("\n") : []
+      for (var i = 0; i < lines.length; i++) {
+        var tab = lines[i].indexOf("\t")
+        var key = tab < 0 ? lines[i] : lines[i].substring(0, tab)
+        var value = tab < 0 ? "" : lines[i].substring(tab + 1)
+        if (key === "saved" && value.charAt(0) === "/") saved = value
+        else if (key === "copied") copied = value === "1"
+      }
+      root.sharePath = saved
+      if (exitCode !== 0) root.shareState = "failed"
+      else if (copied && saved) root.shareState = "done"
+      else if (copied) root.shareState = "copied"
+      else if (saved) root.shareState = "saved"
+      else root.shareState = "lost"
     }
   }
 
